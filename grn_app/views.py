@@ -8,6 +8,7 @@ from django.shortcuts import render
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
 from .integrations import send_grn_to_external_api
@@ -15,6 +16,11 @@ from .models import GRN
 from .serializers import GRNSerializer, normalize_grn_payload
 
 logger = logging.getLogger(__name__)
+
+
+class GRNPagination(PageNumberPagination):
+    page_size_query_param = 'page_size'
+    max_page_size = 200
 
 
 @api_view(['GET'])
@@ -37,8 +43,10 @@ class GRNViewSet(
     mixins.CreateModelMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
+    mixins.UpdateModelMixin,
     viewsets.GenericViewSet,
 ):
+    pagination_class = GRNPagination
     queryset = (
         GRN.objects.select_related('supplier', 'document_requirement_details', 'value_details')
         .prefetch_related('items', 'api_logs')

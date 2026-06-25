@@ -85,6 +85,7 @@ class GRNApiSyncLog(models.Model):
     api_status = models.CharField(max_length=20, choices=API_STATUS_CHOICES, default='pending')
     request_payload = models.JSONField(blank=True, null=True)
     api_response = models.TextField(blank=True, null=True)
+    receiver_response = models.JSONField(blank=True, null=True)
     api_sent_at = models.DateTimeField(blank=True, null=True)
     http_status_code = models.PositiveIntegerField(blank=True, null=True)
     receiver_url = models.URLField(max_length=500, blank=True, null=True)
@@ -120,6 +121,11 @@ class ValueDetail(models.Model):
     total_after_tax = models.DecimalField(max_digits=12, decimal_places=2, default=0)
 
 class Item(models.Model):
+    class UnitChoices(models.TextChoices):
+        KG = 'KG', 'KG'
+        LITRE = 'Litre', 'Litre'
+        NOS = 'Nos', 'Nos'
+
     grn = models.ForeignKey(GRN, on_delete=models.CASCADE, related_name='items')
     item_id = models.CharField(max_length=50)
     item_serial_number = models.IntegerField()
@@ -130,7 +136,7 @@ class Item(models.Model):
     free_quantity = models.IntegerField(default=0)
     accepted_qty = models.CharField(max_length=50)
     rejected_qty = models.CharField(max_length=50, default="0")
-    unit = models.CharField(max_length=20)
+    unit = models.CharField(max_length=20, choices=UnitChoices.choices, default=UnitChoices.NOS)
     unit_price = models.CharField(max_length=50)
     total_amount = models.DecimalField(max_digits=12, decimal_places=2)
     discount = models.CharField(max_length=50, blank=True, null=True)

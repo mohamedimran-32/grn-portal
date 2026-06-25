@@ -164,6 +164,17 @@ def build_external_grn_payload(grn):
     return payload
 
 
+def _extract_receiver_response_code(response_data):
+    """Extract response code from receiver's response, fallback to local generation."""
+    if not isinstance(response_data, dict):
+        return None
+    for field in ('response_code', 'code', 'grn_code', 'ref_no', 'reference_no', 'id'):
+        value = response_data.get(field)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return None
+
+
 def _map_receiver_status(response_data, http_status_code=None):
     if not isinstance(response_data, dict):
         return 'failed'
@@ -217,7 +228,7 @@ def send_grn_to_external_api(grn):
 
         api_status = _map_receiver_status(response_data, http_status_code=response.status_code)
         receiver_response = _serialize_response_body(response_data)
-        response_code = GRNApiSyncLog.generate_response_code()
+        response_code = _extract_receiver_response_code(response_data)
 
         if response.status_code == 400:
             logger.error(
@@ -253,6 +264,7 @@ def send_grn_to_external_api(grn):
             api_status=api_status,
             request_payload=payload,
             api_response=response_code,
+            receiver_response=response_data,
             api_sent_at=api_sent_at,
             http_status_code=response.status_code,
             receiver_url=receiver_url,
@@ -265,55 +277,55 @@ def send_grn_to_external_api(grn):
             'errors': response_data if response.status_code == 400 else None,
         }
     except WPEPayloadValidationError as exc:
-        response_code = GRNApiSyncLog.generate_response_code()
         logger.error(
             'WPE GRN payload validation failed before send',
             extra={
                 'grn_id': grn.id,
                 'grn_no': grn.grn_no,
                 'validation_errors': exc.errors,
-                'response_code': response_code,
+                'response_code': None,
             },
         )
         _update_grn_sync_state(
             grn,
             api_status='failed',
-            api_response=response_code,
+            api_response=None,
             api_sent_at=api_sent_at,
         )
         GRNApiSyncLog.objects.create(
             grn=grn,
             api_status='failed',
             request_payload=payload,
-            api_response=response_code,
+            api_response=None,
+            receiver_response=None,
             api_sent_at=api_sent_at,
             receiver_url=receiver_url,
         )
         return {
             'api_status': 'failed',
-            'api_response': response_code,
+            'api_response': None,
             'api_sent_at': api_sent_at,
             'http_status_code': None,
             'errors': exc.errors,
         }
     except Exception as exc:
         error_message = str(exc)
-        response_code = GRNApiSyncLog.generate_response_code()
         logger.exception(
             'WPE GRN sync failed',
-            extra={'grn_id': grn.id, 'grn_no': grn.grn_no, 'response_code': response_code},
+            extra={'grn_id': grn.id, 'grn_no': grn.grn_no, 'response_code': None},
         )
         _update_grn_sync_state(
             grn,
             api_status='failed',
-            api_response=response_code,
+            api_response=None,
             api_sent_at=api_sent_at,
         )
         GRNApiSyncLog.objects.create(
             grn=grn,
             api_status='failed',
             request_payload=payload,
-            api_response=response_code,
+            api_response=None,
+            receiver_response=None,
             api_sent_at=api_sent_at,
             receiver_url=receiver_url,
         )
@@ -323,7 +335,7 @@ def send_grn_to_external_api(grn):
         )
         return {
             'api_status': 'failed',
-            'api_response': response_code,
+            'api_response': None,
             'api_sent_at': api_sent_at,
             'http_status_code': None,
             'errors': error_message,

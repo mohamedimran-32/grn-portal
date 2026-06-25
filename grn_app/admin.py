@@ -37,3 +37,4 @@ class GRNApiSyncLogAdmin(admin.ModelAdmin):
     list_display = ('grn', 'api_status', 'http_status_code', 'api_sent_at', 'created_at')
     list_filter = ('api_status', 'created_at', 'api_sent_at')
     search_fields = ('grn__grn_no', 'grn__po_no', 'api_response')
+    readonly_fields = ('request_payload', 'receiver_response')

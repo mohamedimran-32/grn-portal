@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from collections.abc import Mapping
 
 from django.http import QueryDict
@@ -106,6 +107,19 @@ def _normalize_structured_request(data):
     for key, value in data.items():
         _assign_nested(nested, _split_key(str(key)), value)
     return nested
+
+
+def _deep_merge_payload(existing, incoming):
+    if isinstance(existing, Mapping) and isinstance(incoming, Mapping):
+        merged = {key: deepcopy(value) for key, value in existing.items()}
+        for key, value in incoming.items():
+            merged[key] = _deep_merge_payload(merged.get(key), value)
+        return merged
+
+    if isinstance(incoming, list):
+        return [deepcopy(item) for item in incoming]
+
+    return deepcopy(incoming)
 
 
 def normalize_grn_payload(data):
@@ -242,7 +256,46 @@ class ValueDetailSerializer(serializers.ModelSerializer):
         exclude = ('id', 'grn')
 
 
+class NormalizedUnitChoiceField(serializers.ChoiceField):
+    def __init__(self, *args, aliases=None, **kwargs):
+        self.aliases = aliases or {}
+        super().__init__(*args, **kwargs)
+
+    def to_internal_value(self, data):
+        normalized = str(data or '').strip()
+        if normalized:
+            normalized = self.aliases.get(normalized.lower(), normalized)
+        return super().to_internal_value(normalized)
+
+
 class ItemSerializer(serializers.ModelSerializer):
+    UNIT_ALIASES = {
+        'kg': Item.UnitChoices.KG,
+        'kgs': Item.UnitChoices.KG,
+        'kilogram': Item.UnitChoices.KG,
+        'kilograms': Item.UnitChoices.KG,
+        'l': Item.UnitChoices.LITRE,
+        'lt': Item.UnitChoices.LITRE,
+        'ltr': Item.UnitChoices.LITRE,
+        'litre': Item.UnitChoices.LITRE,
+        'litres': Item.UnitChoices.LITRE,
+        'liter': Item.UnitChoices.LITRE,
+        'liters': Item.UnitChoices.LITRE,
+        'no': Item.UnitChoices.NOS,
+        'nos': Item.UnitChoices.NOS,
+        'number': Item.UnitChoices.NOS,
+        'numbers': Item.UnitChoices.NOS,
+        'piece': Item.UnitChoices.NOS,
+        'pieces': Item.UnitChoices.NOS,
+    }
+
+    unit = NormalizedUnitChoiceField(
+        choices=Item.UnitChoices.choices,
+        aliases=UNIT_ALIASES,
+        default=Item.UnitChoices.NOS,
+        required=False,
+    )
+
     class Meta:
         model = Item
         exclude = ('id', 'grn')
@@ -264,6 +317,7 @@ class GRNApiSyncLogSerializer(serializers.ModelSerializer):
             'id',
             'api_status',
             'api_response',
+            'receiver_response',
             'api_sent_at',
             'http_status_code',
             'receiver_url',
@@ -344,6 +398,133 @@ class GRNSerializer(serializers.ModelSerializer):
             Item.objects.create(grn=grn, **item_data)
 
         return grn
+
+    def update(self, instance, validated_data):
+        normalized_input = normalize_grn_payload(self.initial_data)
+
+        supplier_data = validated_data.pop('supplier', None)
+        doc_req_data = validated_data.pop('document_requirement_details', None)
+        value_data = validated_data.pop('value_details', None)
+        items_data = validated_data.pop('items', None)
+        additional_details = validated_data.pop('additional_details', serializers.empty)
+
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        instance.save()
+
+        if supplier_data is not None:
+            supplier = instance.supplier
+            for field, value in supplier_data.items():
+                setattr(supplier, field, value)
+            supplier.save()
+
+        if doc_req_data is not None:
+            document_requirement, _ = DocumentRequirementDetail.objects.get_or_create(grn=instance)
+            for field, value in doc_req_data.items():
+                setattr(document_requirement, field, value)
+            document_requirement.save()
+
+        if value_data is not None:
+            value_detail, _ = ValueDetail.objects.get_or_create(grn=instance)
+            for field, value in value_data.items():
+                setattr(value_detail, field, value)
+            value_detail.save()
+
+        if items_data is not None:
+            instance.items.all().delete()
+            for item_data in items_data:
+                Item.objects.create(grn=instance, **item_data)
+
+        existing_payload = deepcopy(instance.raw_payload or {})
+        incoming_payload = normalized_input if isinstance(normalized_input, Mapping) else {}
+        merged_payload = _deep_merge_payload(existing_payload, incoming_payload)
+
+        if additional_details is not serializers.empty:
+            merged_payload['additional_details'] = _deep_merge_payload(
+                merged_payload.get('additional_details', {}),
+                additional_details,
+            )
+
+        document_requirement = getattr(instance, 'document_requirement_details', None)
+        value_detail = getattr(instance, 'value_details', None)
+
+        merged_payload['document_details'] = {
+            'po_no': instance.po_no,
+            'po_date': str(instance.po_date),
+            'grn_no': instance.grn_no,
+            'grn_date': str(instance.grn_date),
+            'supplier_invoice_no': instance.supplier_invoice_no,
+            'supplier_invoice_date': str(instance.supplier_invoice_date),
+            'gateentry_bookno': instance.gateentry_bookno or '',
+            'gateentry_bookdate': instance.gateentry_bookdate or '',
+            'tolerance': instance.tolerance,
+        }
+        merged_payload['document_requirement_details'] = {
+            'req_date': getattr(document_requirement, 'req_date', None) or '',
+            'req_person_name': getattr(document_requirement, 'req_person_name', None) or '',
+            'req_person_id': getattr(document_requirement, 'req_person_id', None) or '',
+            'req_department': getattr(document_requirement, 'req_department', None) or '',
+            'req_reason': getattr(document_requirement, 'req_reason', None) or '',
+        }
+        merged_payload['supplier_details'] = {
+            'supplier_id': instance.supplier.supplier_id,
+            'gstin': instance.supplier.gstin or '',
+            'contact_name': instance.supplier.contact_name,
+            'trade_name': instance.supplier.trade_name,
+            'contact_type': instance.supplier.contact_type,
+            'address1': instance.supplier.address1,
+            'address2': instance.supplier.address2 or '',
+            'location': instance.supplier.location,
+            'pincode': instance.supplier.pincode,
+            'state_name': instance.supplier.state_name,
+            'state_code': instance.supplier.state_code,
+            'country': instance.supplier.country,
+            'person_name': instance.supplier.person_name or '',
+            'phone_number': instance.supplier.phone_number,
+            'email': instance.supplier.email or '',
+            'category': instance.supplier.category,
+            'segment': instance.supplier.segment or '',
+            'sub_segment': instance.supplier.sub_segment or '',
+            'sales_contact_id': instance.supplier.sales_contact_id or '',
+            'currency': instance.supplier.currency or '',
+        }
+        merged_payload['items'] = [
+            {
+                'item_id': item.item_id,
+                'item_serial_number': item.item_serial_number,
+                'product_description': item.product_description,
+                'hsn_code': item.hsn_code,
+                'total_quantity': item.total_quantity,
+                'quantity': item.quantity,
+                'free_quantity': item.free_quantity,
+                'accepted_qty': item.accepted_qty,
+                'rejected_qty': item.rejected_qty,
+                'unit': item.unit,
+                'unit_price': item.unit_price,
+                'total_amount': str(item.total_amount),
+                'discount': item.discount or '',
+                'assessable_value': str(item.assessable_value),
+                'gst_rate': item.gst_rate,
+                'igst_amount': item.igst_amount or '',
+                'cgst_amount': item.cgst_amount or '',
+                'sgst_amount': item.sgst_amount or '',
+                'total_item_value': item.total_item_value,
+            }
+            for item in instance.items.all().order_by('item_serial_number', 'id')
+        ]
+        merged_payload['value_details'] = {
+            'freight_charge': str(getattr(value_detail, 'freight_charge', '') or ''),
+            'loading_unloading_charge': getattr(value_detail, 'loading_unloading_charge', None) or '',
+            'total_before_tax': float(getattr(value_detail, 'total_before_tax', 0) or 0),
+            'total_tax_amount': float(getattr(value_detail, 'total_tax_amount', 0) or 0),
+            'total_after_tax': float(getattr(value_detail, 'total_after_tax', 0) or 0),
+        }
+        merged_payload.setdefault('additional_details', {})
+
+        instance.raw_payload = merged_payload
+        instance.save(update_fields=['raw_payload', 'updated_at'])
+
+        return instance
 
     def get_latest_api_log(self, instance):
         latest_log = instance.api_logs.first()

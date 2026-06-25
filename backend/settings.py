@@ -86,9 +86,8 @@ SECRET_KEY = os.getenv(
 )
 DEBUG = env_bool('DEBUG', False)
 
-ALLOWED_HOSTS = env_list('ALLOWED_HOSTS', ['127.0.0.1', 'localhost'])
+ALLOWED_HOSTS = env_list('ALLOWED_HOSTS', ['127.0.0.1', 'localhost',])
 CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS')
-
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
@@ -113,7 +112,7 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
-cors_allow_all_origins = os.getenv('CORS_ALLOW_ALL_ORIGINS')
+cors_allow_all_origins = os.getenv('CORS_ALLOW_ALL_ORIGINS', "https://0jg3k69j-9000.inc1.devtunnels.ms/")
 if cors_allow_all_origins is None:
     CORS_ALLOW_ALL_ORIGINS = DEBUG
 else:

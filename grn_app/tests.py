@@ -106,7 +106,10 @@ class GRNApiTests(APITestCase):
 
     @patch('grn_app.integrations.requests.post')
     def test_create_grn_persists_records_from_json_payload(self, mock_post):
-        mock_post.return_value = self._mock_response(payload={'status': 'sent', 'received': True}, status_code=201)
+        mock_post.return_value = self._mock_response(
+            payload={'status': 'sent', 'received': True, 'response_code': 'WPE-GRN-000123'},
+            status_code=201,
+        )
 
         response = self.client.post('/api/grns/', self.payload, format='json', HTTP_ORIGIN='https://portal.example.com')
 
@@ -119,6 +122,7 @@ class GRNApiTests(APITestCase):
         self.assertEqual(GRNApiSyncLog.objects.count(), 1)
 
         grn = GRN.objects.select_related('supplier', 'document_requirement_details', 'value_details').get()
+        sync_log = GRNApiSyncLog.objects.get()
         self.assertTrue(grn.grn_no.startswith('GRN-2604-'))
         self.assertEqual(grn.po_no, 'PO-1001')
         self.assertEqual(grn.api_source, 'https://portal.example.com')
@@ -129,11 +133,17 @@ class GRNApiTests(APITestCase):
         self.assertEqual(grn.raw_payload['additional_details']['site_name'], 'Main Site')
         self.assertEqual(grn.api_status, 'sent')
         self.assertIsNotNone(grn.api_sent_at)
-        self.assertRegex(grn.api_response or '', r'^\d{6}$')
+        self.assertEqual(grn.api_response, 'WPE-GRN-000123')
+        self.assertEqual(sync_log.api_response, 'WPE-GRN-000123')
+        self.assertEqual(sync_log.receiver_response, {'status': 'sent', 'received': True, 'response_code': 'WPE-GRN-000123'})
         self.assertEqual(response.data['api_status'], 'sent')
         self.assertEqual(response.data['latest_api_log']['api_status'], 'sent')
-        self.assertRegex(response.data['api_response'] or '', r'^\d{6}$')
-        self.assertRegex(response.data['latest_api_log']['api_response'] or '', r'^\d{6}$')
+        self.assertEqual(response.data['api_response'], 'WPE-GRN-000123')
+        self.assertEqual(response.data['latest_api_log']['api_response'], 'WPE-GRN-000123')
+        self.assertEqual(
+            response.data['latest_api_log']['receiver_response'],
+            {'status': 'sent', 'received': True, 'response_code': 'WPE-GRN-000123'},
+        )
         self.assertEqual(mock_post.call_args.args[0], 'http://127.0.0.1:9000/api/grn/grncreate/')
         self.assertEqual(mock_post.call_args.kwargs['json']['document_details']['grn_no'], grn.grn_no)
         self.assertEqual(mock_post.call_args.kwargs['headers']['Content-Type'], 'application/json')
@@ -205,8 +215,79 @@ class GRNApiTests(APITestCase):
         self.assertEqual(grn.items.get().product_description, 'Copper Wire')
         self.assertEqual(grn.raw_payload['items'][0]['quantity'], '5')
         self.assertEqual(grn.api_status, 'duplicate')
+        self.assertIsNone(grn.api_response)
         self.assertEqual(response.data['api_status'], 'duplicate')
+        self.assertIsNone(response.data['api_response'])
         self.assertEqual(GRNApiSyncLog.objects.count(), 1)
+
+    @patch('grn_app.integrations.requests.post')
+    def test_patch_grn_updates_nested_fields_and_preserves_raw_payload_keys(self, mock_post):
+        mock_post.return_value = self._mock_response(payload={'status': 'sent', 'received': True})
+
+        create_response = self.client.post('/api/grns/', self.payload, format='json')
+        self.assertEqual(create_response.status_code, status.HTTP_201_CREATED)
+
+        grn_id = create_response.data['id']
+        patch_payload = {
+            'document_details': {
+                'supplier_invoice_no': 'INV-99',
+                'tolerance': 'Yes',
+            },
+            'document_requirement_details': {
+                'req_reason': 'Updated after inward inspection',
+            },
+            'supplier_details': {
+                'phone_number': '7777777777',
+                'person_name': 'Sonal',
+            },
+            'additional_details': {
+                'site_name': 'Expansion Site',
+                'presales_ref_no': 'PS-0091',
+            },
+        }
+
+        patch_response = self.client.patch(f'/api/grns/{grn_id}/', patch_payload, format='json')
+
+        self.assertEqual(patch_response.status_code, status.HTTP_200_OK)
+
+        grn = GRN.objects.select_related('supplier', 'document_requirement_details').get(id=grn_id)
+        self.assertEqual(grn.supplier_invoice_no, 'INV-99')
+        self.assertEqual(grn.tolerance, 'Yes')
+        self.assertEqual(grn.document_requirement_details.req_reason, 'Updated after inward inspection')
+        self.assertEqual(grn.supplier.phone_number, '7777777777')
+        self.assertEqual(grn.supplier.person_name, 'Sonal')
+        self.assertEqual(grn.raw_payload['additional_details']['site_name'], 'Expansion Site')
+        self.assertEqual(grn.raw_payload['additional_details']['presales_ref_no'], 'PS-0091')
+        self.assertEqual(grn.raw_payload['additional_details']['driver_name'], 'Suresh')
+        self.assertEqual(grn.raw_payload['document_details']['supplier_invoice_no'], 'INV-99')
+        self.assertEqual(patch_response.data['additional_details']['presales_ref_no'], 'PS-0091')
+        self.assertEqual(GRNApiSyncLog.objects.count(), 1)
+
+    @patch('grn_app.integrations.requests.post')
+    def test_create_grn_normalizes_supported_unit_aliases(self, mock_post):
+        mock_post.return_value = self._mock_response(payload={'status': 'sent', 'received': True})
+        payload = deepcopy(self.payload)
+        payload['items'][0]['unit'] = 'liter'
+
+        response = self.client.post('/api/grns/', payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        grn = GRN.objects.get()
+        self.assertEqual(grn.items.get().unit, 'Litre')
+        self.assertEqual(response.data['items'][0]['unit'], 'Litre')
+        self.assertEqual(mock_post.call_args.kwargs['json']['items'][0]['unit'], 'Litre')
+
+    @patch('grn_app.integrations.requests.post')
+    def test_create_grn_rejects_unknown_unit(self, mock_post):
+        payload = deepcopy(self.payload)
+        payload['items'][0]['unit'] = 'Bucket'
+
+        response = self.client.post('/api/grns/', payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('unit', response.data['items'][0])
+        self.assertEqual(GRN.objects.count(), 0)
+        mock_post.assert_not_called()
 
     @patch('grn_app.integrations.requests.post')
     def test_receiver_duplicate_on_non_2xx_is_failed(self, mock_post):
@@ -225,16 +306,24 @@ class GRNApiTests(APITestCase):
 
     @patch('grn_app.integrations.requests.post')
     def test_receiver_400_marks_failed_and_logs_invalid_payload_errors(self, mock_post):
-        receiver_errors = {'status': 'error', 'errors': {'po_no': ['This field is required.']}}
+        receiver_errors = {
+            'status': 'error',
+            'response_code': 'WPE-VAL-000045',
+            'errors': {'po_no': ['This field is required.']},
+        }
         mock_post.return_value = self._mock_response(payload=receiver_errors, status_code=400)
 
         response = self.client.post('/api/grns/', self.payload, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         grn = GRN.objects.get()
+        sync_log = GRNApiSyncLog.objects.get()
         self.assertEqual(grn.api_status, 'failed')
+        self.assertEqual(grn.api_response, 'WPE-VAL-000045')
         self.assertEqual(response.data['api_status'], 'failed')
-        self.assertEqual(GRNApiSyncLog.objects.get().http_status_code, 400)
+        self.assertEqual(sync_log.http_status_code, 400)
+        self.assertEqual(sync_log.api_response, 'WPE-VAL-000045')
+        self.assertEqual(sync_log.receiver_response, receiver_errors)
 
     @patch('grn_app.integrations.requests.post')
     def test_next_grn_number_increments_for_same_month(self, mock_post):
@@ -263,8 +352,8 @@ class GRNApiTests(APITestCase):
 
         self.assertEqual(result['api_status'], 'sent')
         self.assertEqual(grn.api_status, 'sent')
-        self.assertRegex(grn.api_response or '', r'^\d{6}$')
-        self.assertRegex(result['api_response'] or '', r'^\d{6}$')
+        self.assertIsNone(grn.api_response)
+        self.assertIsNone(result['api_response'])
         self.assertEqual(GRNApiSyncLog.objects.count(), 2)
         mock_post.assert_called()
 
@@ -281,9 +370,10 @@ class GRNApiTests(APITestCase):
         grn.refresh_from_db()
         self.assertEqual(result['api_status'], 'failed')
         self.assertEqual(grn.api_status, 'failed')
-        self.assertRegex(grn.api_response or '', r'^\d{6}$')
-        self.assertRegex(result['api_response'] or '', r'^\d{6}$')
+        self.assertIsNone(grn.api_response)
+        self.assertIsNone(result['api_response'])
         self.assertEqual(GRNApiSyncLog.objects.count(), 2)
+        self.assertIsNone(GRNApiSyncLog.objects.order_by('-id').first().receiver_response)
 
     @patch('grn_app.integrations.requests.post')
     def test_sync_validates_required_fields_before_posting_to_receiver(self, mock_post):
@@ -299,6 +389,8 @@ class GRNApiTests(APITestCase):
 
         mock_post.assert_not_called()
         self.assertEqual(result['api_status'], 'failed')
+        self.assertIsNone(result['api_response'])
         self.assertIn('items', result['errors'])
         self.assertEqual(grn.api_status, 'failed')
+        self.assertIsNone(grn.api_response)
         self.assertEqual(GRNApiSyncLog.objects.count(), 2)
